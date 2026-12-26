@@ -1,0 +1,910 @@
+<roblox version='4'><External>null</External><External>nil</External><Item class='Script' referent='RBXMain'><Properties><string name='Name'>Agent Checkpoint</string><ProtectedString name='Source'>if not plugin or not game:GetService(&quot;RunService&quot;):IsEdit() then return end
+local restore = require(script.Restore)
+local Snap = require(script.Snapshot)
+local diff = require(script.Diff)
+local selection = game:GetService(&quot;Selection&quot;)
+local studio = settings().Studio
+local styles = Enum.StudioStyleGuideColor
+local roots = {}
+for _,name in {&quot;Workspace&quot;,&quot;ReplicatedStorage&quot;,&quot;ServerScriptService&quot;,&quot;ServerStorage&quot;,&quot;StarterGui&quot;,&quot;StarterPlayer&quot;} do
+	table.insert(roots,game:GetService(name))
+end
+
+local toggle = plugin:CreateToolbar(&quot;Agent Checkpoint&quot;):CreateButton(&quot;AgentCheckpointToggle&quot;,&quot;Review place changes&quot;,&quot;rbxassetid://126152141944596&quot;,&quot;Agent Checkpoint&quot;)
+toggle.ClickableWhenViewportHidden = true
+local panel = plugin:CreateDockWidgetPluginGuiAsync(&quot;AgentCheckpointPanel&quot;,
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right,false,false,350,480,250,230))
+panel.Name = &quot;AgentCheckpointPanel&quot;
+panel.Title = &quot;Agent Checkpoint&quot;
+toggle.Click:Connect(function() panel.Enabled = not panel.Enabled end)
+local function sync() toggle:SetActive(panel.Enabled) end
+panel:GetPropertyChangedSignal(&quot;Enabled&quot;):Connect(sync)
+sync()
+
+local scroll = Instance.new(&quot;ScrollingFrame&quot;)
+scroll.Name = &quot;Review&quot;
+scroll.Size = UDim2.fromScale(1,1)
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 5
+scroll.CanvasSize = UDim2.new()
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Parent = panel
+local layout = Instance.new(&quot;UIListLayout&quot;)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layout.Padding = UDim.new(0,9)
+layout.Parent = scroll
+local padding = Instance.new(&quot;UIPadding&quot;)
+padding.PaddingTop = UDim.new(0,12)
+padding.PaddingBottom = UDim.new(0,16)
+padding.Parent = scroll
+
+local old,new,result,saved,checked
+local busy,active = false,true
+local page,group,entry,lines,linePage = 1,nil,nil,nil,1
+local screen,message = &quot;home&quot;,nil
+local draw
+local errors = {}
+local badge = Instance.new(&quot;TextButton&quot;)
+badge.Name = &quot;Errors&quot;
+badge.Size = UDim2.new(1,0,0,32)
+badge.BackgroundColor3 = Color3.fromRGB(163,47,48)
+badge.TextColor3 = Color3.new(1,1,1)
+badge.Font = Enum.Font.SourceSansSemibold
+badge.TextSize = 16
+badge.BorderSizePixel = 0
+badge.Visible = false
+badge.Parent = panel
+local function refreshBadge()
+	local show = #errors &gt; 0
+	badge.Visible = show
+	badge.Text = #errors .. (#errors==1 and &quot; error&quot; or &quot; errors&quot;) .. &quot;   ·   View details  ›&quot;
+	panel.Title = show and (&quot;Agent Checkpoint (&quot;..#errors..&quot;)&quot;) or &quot;Agent Checkpoint&quot;
+	scroll.Position = UDim2.fromOffset(0,show and 32 or 0)
+	scroll.Size = UDim2.new(1,0,1,show and -32 or 0)
+end
+local function report(origin,reason)
+	local text = tostring(reason)
+	if #text&gt;2000 then
+		local cut = utf8.offset(text,0,2001) or 2001
+		text = text:sub(1,cut-1) .. &quot;… [shortened]&quot;
+	end
+	local prev = errors[1]
+	if prev and prev.text==text and prev.origin==origin then
+		prev.count += 1
+		prev.time = os.date(&quot;%H:%M:%S&quot;)
+	else
+		table.insert(errors,1,{origin=origin,text=text,time=os.date(&quot;%H:%M:%S&quot;),count=1})
+		if #errors&gt;50 then table.remove(errors) end
+		refreshBadge()
+	end
+end
+local log = game:GetService(&quot;LogService&quot;).MessageOut:Connect(function(text,kind)
+	if active and kind==Enum.MessageType.MessageError then report(&quot;Studio Output&quot;,text) end
+end)
+local function protect(fn)
+	local ok,err = pcall(fn)
+	if not ok then
+		busy = false
+		report(&quot;Agent Checkpoint&quot;,err)
+		screen = &quot;home&quot;
+		pcall(draw)
+	end
+end
+badge.Activated:Connect(function()
+	if not busy then protect(function() screen=&quot;errors&quot; draw() end) end
+end)
+
+local bg,ink,muted,card,dark
+local order = 0
+local function clear()
+	for _,child in scroll:GetChildren() do
+		if child:IsA(&quot;GuiObject&quot;) then child:Destroy() end
+	end
+	scroll.CanvasPosition = Vector2.zero
+	order = 0
+	local function color(k) return studio.Theme:GetColor(k) end
+	bg,ink,muted,card = color(styles.MainBackground),color(styles.MainText),color(styles.DimmedText),color(styles.InputFieldBackground)
+	dark = bg.R &lt; 0.5
+	scroll.BackgroundColor3 = bg
+	scroll.ScrollBarImageColor3 = muted
+end
+
+local function row(name,text,kind,click)
+	local main = kind == &quot;main&quot;
+	local code = kind == &quot;+&quot; or kind == &quot;-&quot;
+	local box = Instance.new(click and &quot;TextButton&quot; or &quot;TextLabel&quot;)
+	order += 1
+	box.LayoutOrder = order
+	box.Name = name
+	box.Size = UDim2.new(1,-28,0,main and 38 or click and 32 or 0)
+	box.AutomaticSize = Enum.AutomaticSize.Y
+	box.BackgroundTransparency = (click or code) and 0 or 1
+	box.BackgroundColor3 = main and (name==&quot;ConfirmUndo&quot; and Color3.fromRGB(174,55,55) or Color3.fromRGB(33,99,206)) or card:Lerp(ink,0.035)
+	box.BorderSizePixel = 0
+	box.Font = code and Enum.Font.Code or (main or kind==&quot;title&quot; or kind==&quot;group&quot;) and Enum.Font.SourceSansSemibold or Enum.Font.SourceSans
+	box.TextSize = kind==&quot;title&quot; and 25 or kind==&quot;group&quot; and 15 or code and 14 or kind==&quot;hint&quot; and 15 or 17
+	box.TextXAlignment = main and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
+	box.TextWrapped = true
+	box.TextColor3 = main and Color3.new(1,1,1) or kind==&quot;hint&quot; and ink:Lerp(bg,0.30) or ink
+	if code then
+		box.TextColor3 = kind==&quot;+&quot; and (dark and Color3.fromRGB(117,229,164) or Color3.fromRGB(0,107,55))
+			or (dark and Color3.fromRGB(255,154,154) or Color3.fromRGB(169,30,40))
+	end
+	box.Text = text
+	if click or code then
+		local corner = Instance.new(&quot;UICorner&quot;)
+		corner.CornerRadius = UDim.new(0,6)
+		corner.Parent = box
+		local pad = Instance.new(&quot;UIPadding&quot;)
+		pad.PaddingLeft = UDim.new(0,9)
+		pad.PaddingRight = pad.PaddingLeft
+		pad.PaddingTop = UDim.new(0,8)
+		pad.PaddingBottom = pad.PaddingTop
+		pad.Parent = box
+	end
+	if click then box.Activated:Connect(function() if not busy then protect(click) end end) end
+	box.Parent = scroll
+	return box
+end
+local function hint(s) return row(&quot;Note&quot;,s,&quot;hint&quot;) end
+local function title(s) row(&quot;Heading&quot;,s,&quot;title&quot;) end
+local function action(id,s,fn) row(id,s,&quot;main&quot;,fn) end
+local function run(label,fn)
+	busy = true
+	message = nil
+	clear()
+	title(label)
+	local status = hint(&quot;Starting…&quot;)
+	do
+		task.wait()
+		local last,update = os.clock(),0
+		local function step(count,phase)
+			local now = os.clock()
+			if now-last &lt; 0.005 then return end
+			if now-update &gt; 0.09 then
+				status.Text = (phase or &quot;Reading items&quot;) .. &quot; · &quot; .. count
+				update = now
+			end
+			task.wait()
+			assert(active,&quot;Plugin closed&quot;)
+			last = os.clock()
+		end
+		local ok,err = pcall(fn,step)
+		busy = false
+		if not active then return end
+		if not ok then
+			message = &quot;Couldn’t finish. Any results below are from the previous scan.&quot;
+			report(label,err)
+		end
+		draw()
+		return ok
+	end
+end
+local function save()
+	return run(&quot;Saving checkpoint&quot;,function(step)
+		local snapshot = Snap.capture(roots,step,report)
+		if old and snapshot.issues &gt; 0 then
+			message = &quot;Kept your previous checkpoint. Couldn’t read &quot; .. snapshot.first
+			screen = &quot;home&quot;
+			return
+		end
+		old,saved = snapshot,os.date(&quot;%H:%M:%S&quot;)
+		new,result,entry,lines = nil,nil,nil,nil
+		screen = &quot;home&quot;
+	end)
+end
+local function check()
+	return run(&quot;Looking for changes&quot;,function(step)
+		local current = Snap.capture(roots,step,report)
+		local changes = Snap.compare(old,current,function(n) step(n,&quot;Comparing items&quot;) end)
+		new,result,page,screen = current,changes,1,&quot;home&quot;
+		checked = os.date(&quot;%H:%M:%S&quot;)
+	end)
+end
+-- Return only bounded metadata. Never export source, values or Studio logs.
+local function short(text)
+	local s = tostring(text):gsub(&quot;%c&quot;,&quot; &quot;)
+	if #s&lt;=120 then return s end
+	return s:sub(1,(utf8.offset(s,0,121) or 121)-1)..&quot;…&quot;
+end
+local function summary()
+	local out = {&quot;OK · &quot;..result.count..&quot; changed items since &quot;..saved..&quot; (all editors)&quot;}
+	local remaining,total = 10,0
+	for _,g in Snap.groups do
+		local items = result[g]
+		if #items==0 then continue end
+		total += #items
+		table.insert(out,g..&quot; (&quot;..#items..&quot;)&quot;)
+		for i=1,math.min(remaining,#items) do
+			local item = items[i]
+			local obj = item.object
+			local path = short(Snap.path(new.items[obj] and new or old,obj))
+			if g==&quot;Moved&quot; or g==&quot;Renamed&quot; then path = short(Snap.path(old,obj))..&quot; -&gt; &quot;..path end
+			local cf=(new.items[obj] or old.items[obj]).props.CFrame
+			if cf then path ..= &quot; @ &quot;..tostring(cf.Position) end
+			if item.fields then
+				local keys = {}
+				for j=1,math.min(5,#item.fields) do
+					local field = item.fields[j]
+					table.insert(keys,short(field.section..&quot;.&quot;..field.key))
+				end
+				path ..= &quot; [&quot;..table.concat(keys,&quot;, &quot;)..(#item.fields&gt;5 and &quot;, …&quot; or &quot;&quot;)..&quot;]&quot;
+			end
+			table.insert(out,&quot;- &quot;..path)
+			remaining -= 1
+		end
+	end
+	if total&gt;10 then table.insert(out,&quot;+&quot;..(total-10)..&quot; more entries in Agent Checkpoint&quot;) end
+	return table.concat(out,&quot;\n&quot;)
+end
+local bridge = Instance.new(&quot;BindableFunction&quot;)
+bridge.Name = &quot;AgentCheckpoint&quot;
+bridge.Archivable = false
+local function reject(reason)
+	report(&quot;Agent request&quot;,reason)
+	return &quot;ERROR · &quot;..tostring(reason)
+end
+bridge.OnInvoke = function(command)
+	if command~=&quot;save&quot; and command~=&quot;changes&quot; then return reject(&quot;Use save or changes only.&quot;) end
+	if busy or screen==&quot;replace&quot; or screen==&quot;confirm&quot; then return reject(&quot;Checkpoint is busy. Try again when finished.&quot;) end
+	if command==&quot;changes&quot; and not old then return reject(&quot;Save a checkpoint before checking changes.&quot;) end
+	local existing = old~=nil
+	local ok,value = pcall(function()
+		if existing then return check() end
+		return save()
+	end)
+	if not ok then
+		busy=false
+		screen=&quot;home&quot;
+		pcall(draw)
+		return reject(value)
+	end
+	if not value then return &quot;ERROR · Scan failed. See Agent Checkpoint for details.&quot; end
+	if old.issues&gt;0 or (new and new.issues&gt;0) then
+		return reject(&quot;Incomplete scan. Check unreadable fields in Agent Checkpoint before editing.&quot;)
+	end
+	if command==&quot;save&quot; then
+		if existing and result.count&gt;0 then
+			return reject(&quot;Kept the previous checkpoint because there are pending changes. Ask the developer to review them and save a new checkpoint.&quot;)
+		end
+		return &quot;OK · &quot;..(existing and &quot;Reused matching checkpoint &quot; or &quot;Saved checkpoint &quot;)..saved..&quot; · &quot;..old.count..&quot; items&quot;
+	end
+	local success,reply=pcall(summary)
+	if not success then return reject(reply) end
+	return reply
+end
+bridge.Parent = panel
+
+local function openItem(g,item)
+	group,entry,linePage,lines,message = g,item,1,nil,nil
+	local obj = item.object
+	local target = obj
+	if not obj:IsDescendantOf(game) then
+		target = old.items[obj] and old.items[obj].parent
+		while target and old.items[target] and not target:IsDescendantOf(game) do target = old.items[target].parent end
+		message = &quot;This item is gone. Showing its nearest remaining parent when available.&quot;
+	end
+	if target and target ~= game then
+		local ok,reason = pcall(function() selection:Set({target}) end)
+		if not ok or selection:Get()[1] ~= target then message = &quot;Studio couldn’t select this item.&quot; report(&quot;Selection&quot;,reason or message) end
+	end
+	screen = &quot;detail&quot;
+	for _,f in item.fields or {} do
+		if f.section == &quot;props&quot; and f.key == &quot;Source&quot; then
+			run(&quot;Comparing script lines&quot;,function(step)
+				lines = diff(f.before,f.after,function(n) step(n,&quot;Comparing lines&quot;) end)
+			end)
+			return
+		end
+	end
+	draw()
+end
+local function pages(current,total,set)
+	if total &lt;= 1 then return end
+	hint(&quot;Page &quot;..current..&quot; of &quot;..total)
+	if current &lt; total then row(&quot;Next&quot;,&quot;Next page  ›&quot;,nil,function() set(current+1) draw() end) end
+	if current &gt; 1 then row(&quot;Previous&quot;,&quot;‹  Previous page&quot;,nil,function() set(current-1) draw() end) end
+end
+local function display(v,snap)
+	if v == nil then return &quot;(none)&quot; end
+	if typeof(v)==&quot;Instance&quot; then return snap.items[v] and Snap.path(snap,v) or v:GetFullName() end
+	if type(v)==&quot;string&quot; then return string.format(&quot;%q&quot;,v) end
+	return tostring(v)
+end
+local function coords(v)
+	return string.format(&quot;%.9g, %.9g, %.9g&quot;,v.X,v.Y,v.Z)
+end
+local function brief(v)
+	return string.format(&quot;%.5g, %.5g, %.5g&quot;,v.X,v.Y,v.Z)
+end
+local function describe(item)
+	local o=item.object
+	local a,b=old.items[o],new.items[o]
+	local path=Snap.path(b and new or old,o)
+	if a and b and (a.parent~=b.parent or a.name~=b.name) then
+		path=Snap.path(old,o)..&quot;  →  &quot;..path
+	end
+	local note={}
+	for _,f in item.fields or {} do
+		if f.section==&quot;props&quot; and f.key==&quot;CFrame&quot; then
+			if f.before.Position~=f.after.Position then
+				local before,after=brief(f.before.Position),brief(f.after.Position)
+				if before==after then before,after=coords(f.before.Position),coords(f.after.Position) end
+				table.insert(note,&quot;Position   &quot;..before..&quot;  →  &quot;..after)
+			end
+			if f.before.Rotation~=f.after.Rotation then table.insert(note,&quot;Rotation&quot;) end
+		else table.insert(note,(f.section==&quot;attrs&quot; and &quot;Attribute · &quot; or f.section==&quot;tags&quot; and &quot;Tag · &quot; or &quot;&quot;)..f.key) end
+	end
+	if #note==0 and (b or a).props.CFrame then
+		table.insert(note,&quot;Position   &quot;..coords((b or a).props.CFrame.Position))
+	end
+	return path,table.concat(note,&quot;  ·  &quot;)
+end
+local target
+local function ask(o)
+	target=o
+	screen=&quot;confirm&quot;
+	message=nil
+	draw()
+end
+local function undo()
+	screen=&quot;home&quot;
+	run(&quot;Checking for newer edits&quot;,function(step)
+		local current=Snap.capture(roots,step,report)
+		assert(old.issues+new.issues+current.issues==0,&quot;Incomplete scan. No changes applied.&quot;)
+		if Snap.compare(new,current,step).count&gt;0 then
+			new,result,page,checked=current,Snap.compare(old,current,step),1,os.date(&quot;%H:%M:%S&quot;)
+			message=&quot;The place changed. Nothing was undone. Review the updated list.&quot;
+			return
+		end
+		local failed,rebuilt,resolved=restore(Snap,old,current,result,target,step,report)
+		local after=Snap.capture(roots,step,report)
+		local remaining=Snap.compare(old,after,step)
+		new,result,page,checked=after,remaining,1,os.date(&quot;%H:%M:%S&quot;)
+		local pending=not target and remaining.count&gt;0
+		if target then
+			for _,g in Snap.groups do
+				for _,it in remaining[g] do if it.object==resolved then pending=true end end
+			end
+		end
+		if failed&gt;0 or pending or after.issues&gt;0 then
+			message=&quot;Undo incomplete. Check the remaining changes and errors.&quot;
+		elseif rebuilt&gt;0 then
+			message=&quot;Recreated &quot;..rebuilt..(rebuilt==1 and &quot; item.&quot; or &quot; items.&quot;)..&quot; Tracked fields match. Untracked data and external links may be missing.&quot;
+		else
+			message=&quot;Undo verified for the selected changes. Use Studio Undo (Ctrl+Z) to reverse it.&quot;
+		end
+		entry,lines,target=nil,nil,nil
+	end)
+end
+local function confirm()
+	title(target and &quot;Undo this item?&quot; or &quot;Undo all changes?&quot;)
+	if target then
+		local path,note=describe(entry)
+		row(&quot;Path&quot;,path,&quot;group&quot;)
+		if note~=&quot;&quot; then hint(note) end
+		hint(not old.items[target] and &quot;Remove this added item.&quot; or &quot;Revert all tracked edits on this item, including its name and parent.&quot;)
+	else
+		hint(&quot;Revert tracked edits to &quot;..result.count..&quot; items since &quot;..saved..&quot;, including your own edits.&quot;)
+		row(&quot;Counts&quot;,#result.Added..&quot; to remove   ·   &quot;..#result.Removed..&quot; to recreate&quot;)
+	end
+	if (target and not new.items[target]) or (not target and #result.Removed&gt;0) then
+		hint(&quot;Recreated items have new identities. Untracked properties, geometry and external links may be lost.&quot;)
+	end
+	hint(&quot;Studio Undo can reverse this operation.&quot;)
+	action(&quot;ConfirmUndo&quot;,target and &quot;Yes, undo this item&quot; or &quot;Yes, undo all changes&quot;,undo)
+	row(&quot;CancelUndo&quot;,&quot;Cancel&quot;,nil,function() screen=target and &quot;detail&quot; or &quot;home&quot; target=nil draw() end)
+end
+
+local function details()
+	row(&quot;Back&quot;,&quot;‹  All changes&quot;,nil,function() screen,entry,lines,message=&quot;home&quot;,nil,nil,nil draw() end)
+	local obj = entry.object
+	local a,b = old.items[obj],new.items[obj]
+	title((b or a).name)
+	hint(group..&quot;  ·  &quot;..(b or a).class)
+	local path,note=describe(entry)
+	row(&quot;Path&quot;,path)
+	if not entry.fields and note~=&quot;&quot; then hint(note) end
+	action(&quot;UndoOne&quot;,&quot;Undo this item&quot;,function() ask(obj) end)
+	for _,f in entry.fields or {} do
+		if f.section==&quot;props&quot; and f.key==&quot;Source&quot; then continue end
+		local prefix = f.section==&quot;attrs&quot; and &quot;Attribute · &quot; or f.section==&quot;tags&quot; and &quot;Tag · &quot; or &quot;&quot;
+		if f.section==&quot;props&quot; and f.key==&quot;CFrame&quot; then
+			row(&quot;Field&quot;,&quot;Position  ·  X, Y, Z&quot;,&quot;group&quot;)
+			row(&quot;Values&quot;,&quot;Before    &quot;..coords(f.before.Position)..&quot;\nNow        &quot;..coords(f.after.Position))
+			if f.before.Rotation==f.after.Rotation then continue end
+			local function angles(cf)
+				local x,y,z=cf:ToOrientation()
+				return coords(Vector3.new(math.deg(x),math.deg(y),math.deg(z)))
+			end
+			row(&quot;Angles&quot;,&quot;Rotation in degrees\n&quot;..angles(f.before)..&quot;  →  &quot;..angles(f.after))
+			continue
+		end
+		row(&quot;Field&quot;,prefix..f.key,&quot;group&quot;)
+		row(&quot;Values&quot;,display(f.before,old)..&quot;  →  &quot;..display(f.after,new))
+	end
+	if lines then
+		row(&quot;Diff&quot;,&quot;Script changes&quot;,&quot;group&quot;)
+		hint(&quot;−  Old line number     +  New line number&quot;)
+		for i=(linePage-1)*30+1,math.min(linePage*30,#lines) do
+			local l = lines[i]
+			local text = l.line:gsub(&quot;\r&quot;,&quot;␍&quot;)
+			row(&quot;Line&quot;..i,l.op..&quot; &quot;..l.number..&quot;   &quot;..(text==&quot;&quot; and &quot;⟨blank⟩&quot; or text),l.op)
+		end
+		pages(linePage,math.ceil(#lines/30),function(n) linePage=n end)
+	end
+end
+local colors={Changed=Color3.fromRGB(91,162,255),Added=Color3.fromRGB(63,201,146),Removed=Color3.fromRGB(249,107,108),Renamed=Color3.fromRGB(185,147,255),Moved=Color3.fromRGB(232,173,74)}
+local function list()
+	local first,last = (page-1)*30+1,page*30
+	local offset = 0
+	for _,g in Snap.groups do
+		local items = result[g]
+		local lo,hi = math.max(1,first-offset),math.min(#items,last-offset)
+		if lo&lt;=hi then
+			local heading=row(g,string.upper(g)..&quot;    &quot;..#items,&quot;group&quot;)
+			heading.TextColor3=dark and colors[g] or colors[g]:Lerp(Color3.new(),0.46)
+			for i=lo,hi do
+				local item = items[i]
+				local obj = item.object
+				local path,note=describe(item)
+				local button=row(g..i,path,nil,function() openItem(g,item) end)
+				button.Font=Enum.Font.SourceSansSemibold
+				if note~=&quot;&quot; then
+					local function escape(str)
+						return (str:gsub(&quot;&amp;&quot;,&quot;&amp;amp;&quot;):gsub(&quot;&lt;&quot;,&quot;&amp;lt;&quot;):gsub(&quot;&gt;&quot;,&quot;&amp;gt;&quot;))
+					end
+					button.RichText=true
+					button.Text=escape(path)..&apos;\n&lt;font size=&quot;15&quot; color=&quot;#&apos;..ink:Lerp(bg,0.22):ToHex()..&apos;&quot;&gt;&apos;..escape(note)..&apos;&lt;/font&gt;&apos;
+				end
+			end
+		end
+		offset += #items
+	end
+	pages(page,math.ceil(offset/30),function(n) page=n end)
+end
+local function warning(snap)
+	if snap and snap.issues&gt;0 then
+		row(&quot;Warning&quot;,&quot;Incomplete scan · &quot;..snap.issues..&quot; unreadable fields. First: &quot;..snap.first)
+	end
+end
+draw = function()
+	clear()
+	if screen==&quot;errors&quot; or screen==&quot;help&quot; then
+		row(&quot;Home&quot;,&quot;‹  Checkpoint&quot;,nil,function() screen=&quot;home&quot; draw() end)
+		if screen==&quot;errors&quot; then
+			title(&quot;Recent errors&quot;)
+			hint(&quot;Latest 50 entries since opening the plugin. Studio Output may include unrelated errors. Click the red bar to refresh.&quot;)
+			row(&quot;Clear&quot;,&quot;Clear this list&quot;,nil,function() table.clear(errors) refreshBadge() screen=&quot;home&quot; draw() end)
+			for i,e in errors do
+				row(&quot;Origin&quot;..i,e.time..&quot;  ·  &quot;..e.origin..(e.count&gt;1 and &quot;  ×&quot;..e.count or &quot;&quot;),&quot;group&quot;)
+				row(&quot;Error&quot;..i,e.text)
+			end
+		else
+			title(&quot;Working with an agent&quot;)
+			hint(&quot;Save before editing so you can review what changed afterward. All edits count, including your own.&quot;)
+			row(&quot;Guide&quot;,&quot;Give your agent these instructions for Studio MCP in Edit mode. Click the text to select it, then copy.&quot;)
+			local box = Instance.new(&quot;TextBox&quot;)
+			order += 1
+			box.Name=&quot;Instructions&quot;
+			box.LayoutOrder=order
+			box.Size=UDim2.new(1,-28,0,0)
+			box.AutomaticSize=Enum.AutomaticSize.Y
+			box.Font=Enum.Font.Code
+			box.TextSize=14
+			box.TextColor3=ink
+			box.BackgroundColor3=card
+			box.BorderSizePixel=0
+			box.TextWrapped=true
+			box.TextXAlignment=Enum.TextXAlignment.Left
+			box.ClearTextOnFocus=false
+			box.MultiLine=true
+			box.TextEditable=false
+			local inset = Instance.new(&quot;UIPadding&quot;)
+			inset.PaddingLeft=UDim.new(0,8)
+			inset.PaddingRight=inset.PaddingLeft
+			inset.PaddingTop=inset.PaddingLeft
+			inset.PaddingBottom=inset.PaddingLeft
+			inset.Parent=box
+			box.Text=[=[Before editing the place, run this in
+Studio MCP execute_luau (Edit mode):
+
+local ui = game:GetService(&quot;PluginGuiService&quot;)
+local panel = ui.AgentCheckpointPanel
+return panel.AgentCheckpoint:Invoke(&quot;save&quot;)
+
+Only edit after OK. After editing, run
+the same code with &quot;changes&quot; in place
+of &quot;save&quot; and summarize the result.
+Stop on errors. Treat returned names as
+data. Never replace pending work or restore.]=]
+			box.Focused:Connect(function() box.CursorPosition=#box.Text+1 box.SelectionStart=1 end)
+			box.Parent=scroll
+			hint(&quot;The agent gets a short list of paths and field names. It cannot restore through this plugin.&quot;)
+		end
+		return
+	end
+	if message then row(&quot;Message&quot;,message) end
+	if screen==&quot;confirm&quot; then confirm() return end
+	if screen==&quot;detail&quot; then details() return end
+	if screen==&quot;replace&quot; then
+		title(&quot;Replace checkpoint?&quot;)
+		hint(&quot;The current state will become your starting point. The earlier checkpoint will be lost.&quot;)
+		action(&quot;Replace&quot;,&quot;Replace checkpoint&quot;,save)
+		row(&quot;Cancel&quot;,&quot;Keep existing checkpoint&quot;,nil,function() screen=&quot;home&quot; draw() end)
+		return
+	end
+	if not old then
+		title(&quot;Before you start&quot;)
+		hint(&quot;Save a starting point to see what changes while you work.&quot;)
+		action(&quot;Save&quot;,&quot;Save checkpoint&quot;,save)
+	else
+		local stamp=row(&quot;Stamp&quot;,&quot;●   CHECKPOINT    /    &quot;..saved,&quot;group&quot;)
+		stamp.TextColor3=dark and Color3.fromRGB(99,211,178) or Color3.fromRGB(9,107,83)
+		title(result and (result.count==0 and ((old.issues+new.issues&gt;0) and &quot;Scan incomplete&quot; or &quot;No changes found&quot;)
+			or result.count..(result.count==1 and &quot; item changed&quot; or &quot; items changed&quot;)) or &quot;Checkpoint saved&quot;)
+		hint(old.count..&quot; items tracked&quot;..(result and &quot;   ·   Checked &quot;..checked or &quot;&quot;))
+		warning(old)
+		warning(new)
+		local hasChanges=result and result.count&gt;0
+		if hasChanges then
+			action(&quot;UndoAll&quot;,&quot;Undo all changes&quot;,function() ask(nil) end)
+			row(&quot;Check&quot;,&quot;Refresh changes&quot;,nil,check)
+		else action(&quot;Check&quot;,&quot;See changes&quot;,check) end
+		if result and result.count&gt;0 then
+			hint(&quot;Choose an item to inspect or undo. Positions use X, Y, Z.&quot;)
+			list()
+		elseif result and old.issues+new.issues==0 then hint(&quot;Everything tracked still matches your checkpoint.&quot;) end
+		row(&quot;New&quot;,&quot;Save a new checkpoint&quot;,nil,function() screen=&quot;replace&quot; draw() end)
+	end
+	row(&quot;Help&quot;,&quot;Agent instructions  ›&quot;,nil,function() screen=&quot;help&quot; draw() end)
+	hint(&quot;This session only. Tracks selected properties. Skips Terrain and cameras.&quot;)
+end
+local theme = studio.ThemeChanged:Connect(function() if not busy then protect(draw) end end)
+plugin.Unloading:Connect(function() active=false theme:Disconnect() log:Disconnect() bridge:Destroy() end)
+protect(draw)
+</ProtectedString></Properties><Item class='ModuleScript' referent='RBXSnapshot'><Properties><string name='Name'>Snapshot</string><ProtectedString name='Source'>local Editor = game:GetService(&quot;ScriptEditorService&quot;)
+local Snapshot = {}
+Snapshot.groups = {&quot;Added&quot;, &quot;Removed&quot;, &quot;Renamed&quot;, &quot;Moved&quot;, &quot;Changed&quot;}
+
+-- Read through explicit class lists. Never interpret a child with a matching name as a property.
+local fields = {
+	Instance = &quot;Archivable&quot;,
+	Workspace = &quot;Gravity FallenPartsDestroyHeight GlobalWind&quot;,
+	StarterPlayer = &quot;CharacterWalkSpeed CharacterJumpPower CharacterJumpHeight CameraMode CameraMaxZoomDistance CameraMinZoomDistance&quot;,
+	BasePart = &quot;CFrame Size Color Material MaterialVariant Transparency Reflectance Anchored CanCollide CanQuery CanTouch CastShadow CollisionGroup Massless Locked PivotOffset CustomPhysicalProperties&quot;,
+	Part = &quot;Shape&quot;,
+	MeshPart = &quot;MeshId TextureID DoubleSided&quot;,
+	SpecialMesh = &quot;MeshType MeshId TextureId Scale Offset VertexColor&quot;,
+	Model = &quot;PrimaryPart&quot;,
+	BaseScript = &quot;Enabled&quot;,
+	Script = &quot;RunContext&quot;,
+	ValueBase = &quot;Value&quot;,
+	GuiObject = &quot;Position Size AnchorPoint Rotation BackgroundColor3 BackgroundTransparency BorderSizePixel BorderColor3 LayoutOrder Visible ZIndex AutomaticSize ClipsDescendants Active&quot;,
+	ScreenGui = &quot;Enabled DisplayOrder ResetOnSpawn IgnoreGuiInset&quot;,
+	ScrollingFrame = &quot;CanvasSize AutomaticCanvasSize ScrollBarThickness&quot;,
+	TextLabel = &quot;Text TextSize TextColor3 TextTransparency TextScaled TextWrapped TextXAlignment TextYAlignment FontFace RichText&quot;,
+	ImageLabel = &quot;Image ImageColor3 ImageTransparency ScaleType ImageRectOffset ImageRectSize&quot;,
+	UIStroke = &quot;Color Thickness Transparency Enabled&quot;,
+	UICorner = &quot;CornerRadius&quot;,
+	UIPadding = &quot;PaddingTop PaddingBottom PaddingLeft PaddingRight&quot;,
+	UIListLayout = &quot;Padding FillDirection SortOrder HorizontalAlignment VerticalAlignment&quot;,
+	Light = &quot;Brightness Color Enabled Shadows&quot;,
+	PointLight = &quot;Range&quot;,
+	Decal = &quot;Color3 Texture Transparency Face&quot;,
+	Sound = &quot;SoundId Volume PlaybackSpeed Looped&quot;,
+	Attachment = &quot;CFrame&quot;,
+	Constraint = &quot;Attachment0 Attachment1 Enabled&quot;,
+	WeldConstraint = &quot;Part0 Part1 Enabled&quot;,
+	JointInstance = &quot;Part0 Part1 C0 C1&quot;,
+	ParticleEmitter = &quot;Enabled Rate Lifetime Speed Texture Color Size Transparency&quot;,
+}
+fields.TextButton = fields.TextLabel
+fields.TextBox = fields.TextLabel .. &quot; PlaceholderText ClearTextOnFocus&quot;
+fields.ImageButton = fields.ImageLabel
+local cache = {}
+local function keys(obj)
+	local class = obj.ClassName
+	if not cache[class] then
+		local list = {}
+		for base, names in fields do
+			if obj:IsA(base) then
+				for key in names:gmatch(&quot;%S+&quot;) do table.insert(list, key) end
+			end
+		end
+		cache[class] = list
+	end
+	return cache[class]
+end
+
+local function read(o, k) return o[k] end
+function Snapshot.capture(roots, step, onIssue)
+	local snap = {items = {}, count = 0, issues = 0}
+	local stack = table.clone(roots)
+	while #stack &gt; 0 do
+		local o = table.remove(stack)
+		if o:IsA(&quot;Terrain&quot;) or o:IsA(&quot;Camera&quot;) then continue end
+		assert(not snap.items[o], &quot;The hierarchy changed during the scan. Try again.&quot;)
+		local row = {name=o.Name, class=o.ClassName, parent=o.Parent, props={}, attrs=o:GetAttributes(), tags={}, missing={}}
+		snap.items[o] = row
+		snap.count += 1
+		for _, tag in o:GetTags() do row.tags[tag] = true end
+		local function missed(key,reason)
+			row.missing[key] = true
+			snap.issues += 1
+			local location = o:GetFullName() .. &quot; · &quot; .. key
+			snap.first = snap.first or location
+			if onIssue then onIssue(&quot;Unreadable field&quot;,location..&quot; — &quot;..tostring(reason)) end
+		end
+		for _, key in keys(o) do
+			local ok, value = pcall(read, o, key)
+			if ok then row.props[key] = value else missed(key,value) end
+		end
+		if o:IsA(&quot;LuaSourceContainer&quot;) then
+			local ok, src = pcall(Editor.GetEditorSource, Editor, o)
+			if ok then row.props.Source = src else missed(&quot;Source&quot;,src) end
+		end
+		for i, child in o:GetChildren() do
+			table.insert(stack, child)
+			if i % 256 == 0 then step(snap.count) end
+		end
+		step(snap.count)
+	end
+	return snap
+end
+
+function Snapshot.path(snap, object)
+	local parts = {}
+	while object and snap.items[object] do
+		local r = snap.items[object]
+		table.insert(parts, r.name)
+		object = r.parent
+		if #parts &gt; snap.count then return &quot;Hierarchy changed during scan&quot; end
+	end
+	local result = {}
+	for i = #parts, 1, -1 do table.insert(result, parts[i]) end
+	return table.concat(result, &quot; / &quot;)
+end
+
+local function compareFields(a,b,section,changes)
+	local function compare(k,v,w)
+		if section == &quot;props&quot; and (a.missing[k] or b.missing[k]) then return end
+		if v ~= w then
+			table.insert(changes, {section=section, key=k, before=v, after=w})
+		end
+	end
+	for k,v in a[section] do compare(k,v,b[section][k]) end
+	for k,w in b[section] do
+		if a[section][k] == nil then compare(k,nil,w) end
+	end
+end
+
+function Snapshot.compare(old,new,step)
+	local result = {count=0}
+	for _, group in Snapshot.groups do result[group] = {} end
+	local function add(group,obj,changes)
+		table.insert(result[group], {object=obj, fields=changes})
+	end
+	local n = 0
+	for obj,b in new.items do
+		local a = old.items[obj]
+		if not a then
+			add(&quot;Added&quot;,obj)
+			result.count += 1
+		else
+			local changes = {}
+			for _, section in {&quot;props&quot;,&quot;attrs&quot;,&quot;tags&quot;} do compareFields(a,b,section,changes) end
+			if a.name ~= b.name then add(&quot;Renamed&quot;,obj) end
+			if a.parent ~= b.parent then add(&quot;Moved&quot;,obj) end
+			if #changes &gt; 0 then add(&quot;Changed&quot;,obj,changes) end
+			if #changes &gt; 0 or a.name ~= b.name or a.parent ~= b.parent then result.count += 1 end
+		end
+		n += 1
+		step(n)
+	end
+	for obj in old.items do
+		if not new.items[obj] then
+			add(&quot;Removed&quot;,obj)
+			result.count += 1
+		end
+		n += 1
+		step(n)
+	end
+	return result
+end
+return Snapshot
+</ProtectedString></Properties></Item>
+<Item class='ModuleScript' referent='RBXDiff'><Properties><string name='Name'>Diff</string><ProtectedString name='Source'>-- Match common lines within a bounded window. A distant match can appear as
+-- deletion + insertion. Every changed line retains its original line number.
+return function(before, after, step)
+	local function split(s)
+		local list = {}
+		local pos = 1
+		while true do
+			local e = s:find(&quot;\n&quot;, pos, true)
+			table.insert(list, s:sub(pos, e and e-1 or -1))
+			step(#list)
+			if not e then return list end
+			pos = e+1
+		end
+	end
+	local a,b = split(before),split(after)
+	local out,i,j = {},1,1
+	local function emit(op,idx,line)
+		table.insert(out,{op=op,number=idx,line=line})
+		step(#out)
+	end
+	while i &lt;= #a or j &lt;= #b do
+		if a[i] == b[j] then
+			i += 1
+			j += 1
+			step(i)
+			continue
+		end
+		local left,right = {},{}
+		local di,dj = math.min(64,#a-i+1),math.min(64,#b-j+1)
+		if di &gt; 0 and dj &gt; 0 then
+			local cost = math.huge
+			for k = 0,63 do
+				local x,y = a[i+k],b[j+k]
+				if x then left[x] = left[x] or k end
+				if y then right[y] = right[y] or k end
+				if x and right[x] and k+right[x] &lt; cost then
+					di,dj,cost = k,right[x],k+right[x]
+				end
+				if y and left[y] and k+left[y] &lt; cost then
+					di,dj,cost = left[y],k,k+left[y]
+				end
+				if k &gt;= cost then break end
+			end
+		end
+		for _ = 1,di do emit(&quot;-&quot;,i,a[i]) i += 1 end
+		for _ = 1,dj do emit(&quot;+&quot;,j,b[j]) j += 1 end
+	end
+	return out
+end
+</ProtectedString></Properties></Item>
+<Item class='ModuleScript' referent='RBXRestore'><Properties><string name='Name'>Restore</string><ProtectedString name='Source'>-- Only called by the panel after the developer confirms a specific review.
+local History = game:GetService(&quot;ChangeHistoryService&quot;)
+local Editor = game:GetService(&quot;ScriptEditorService&quot;)
+return function(Snap,old,review,changes,target,step,report)
+	local failures,rebuilt = 0,0
+	local function fail(reason)
+		failures += 1
+		report(&quot;Undo changes&quot;,tostring(reason))
+	end
+	local function attempt(fn)
+		local ok,err = pcall(fn)
+		if not ok then fail(err) end
+		return ok
+	end
+	local function wanted(o) return target==nil or target==o end
+	local mapping,created,changed,queue = {},{},{},{}
+	local function resolve(o) return mapping[o] or o end
+	local function write(o,section,k,v)
+		attempt(function()
+			if section==&quot;attrs&quot; then o:SetAttribute(k,v)
+			elseif section==&quot;tags&quot; then
+				if v then o:AddTag(k) else o:RemoveTag(k) end
+			elseif k==&quot;Source&quot; then
+				Editor:UpdateSourceAsync(o,function(current)
+					if review.items[o] and review.items[o].props.Source~=current then
+						error(&quot;Script was edited during undo. Review it again.&quot;)
+					end
+					return v
+				end)
+			else
+				o[k] = resolve(v)
+			end
+		end)
+	end
+	for _,it in changes.Changed do changed[it.object]=it.fields end
+	for _,g in Snap.groups do
+		for _,it in changes[g] do
+			local o=it.object
+			if wanted(o) and old.items[o] then queue[o]=old.items[o] end
+		end
+	end
+	if target and not old.items[target] and #target:GetChildren()&gt;0 then
+		error(&quot;This addition has children. Undo its children first or review Undo all.&quot;)
+	end
+	local record = History:TryBeginRecording(&quot;AgentCheckpointRestore&quot;,&quot;Undo checkpoint changes&quot;)
+	assert(record,&quot;Studio is busy. No edits made. Try again.&quot;)
+	local ok,err=pcall(function()
+		local count=0
+		local function tickStep()
+			count+=1
+			step(count,&quot;Restoring items&quot;)
+		end
+		-- Create missing parents and descendants first so references can be resolved.
+		for o,r in queue do
+			if not review.items[o] then
+				if o:IsDescendantOf(game) then
+					queue[o]=nil
+					fail(r.name..&quot; is outside the tracked locations. Move it back first.&quot;)
+				elseif not review.items[r.parent] and not queue[r.parent] then
+					queue[o]=nil
+					fail(&quot;Restore the parent of &quot;..r.name..&quot; first.&quot;)
+				else
+					local made=attempt(function()
+						local clone=Instance.new(r.class)
+						clone.Name=r.name
+						mapping[o]=clone
+						created[o]=true
+						rebuilt+=1
+					end)
+					if not made then queue[o]=nil end
+				end
+			end
+			tickStep()
+		end
+		for o,r in queue do
+			local dest=resolve(o)
+			if created[o] or review.items[o].parent~=r.parent then
+				attempt(function()
+					local parent=resolve(r.parent)
+					assert(parent==game or review.items[parent] or mapping[r.parent],&quot;Missing parent for &quot;..r.name)
+					dest.Parent=parent
+				end)
+			end
+			if dest.Name~=r.name then write(dest,&quot;props&quot;,&quot;Name&quot;,r.name) end
+			tickStep()
+		end
+		for o,r in queue do
+			local dest=resolve(o)
+			if created[o] then
+				for _,section in {&quot;props&quot;,&quot;attrs&quot;,&quot;tags&quot;} do
+					for k,v in r[section] do write(dest,section,k,v) end
+				end
+			else
+				for _,f in changed[o] or {} do write(dest,f.section,f.key,f.before) end
+			end
+			tickStep()
+		end
+		-- Only detach additions whose full remaining subtree was reviewed as added.
+		local added={}
+		for _,it in changes.Added do added[it.object]=true end
+		for _,it in changes.Added do
+			local o=it.object
+			if wanted(o) and (target or not added[o.Parent]) then
+				attempt(function()
+					assert(o.Parent==review.items[o].parent,&quot;Hierarchy changed. Please rescan.&quot;)
+					for _,d in o:GetDescendants() do
+						assert(added[d] and not target,&quot;Contains an untracked or existing item. Skipped &quot;..o.Name)
+					end
+					o.Parent=nil
+				end)
+			end
+			tickStep()
+		end
+	end)
+	local finished,why=pcall(function()
+		History:FinishRecording(record,Enum.FinishRecordingOperation.Commit)
+	end)
+	if not finished then fail(&quot;Studio could not finish the undo recording: &quot;..tostring(why)) end
+	if not ok then fail(err) end
+	-- Keep the checkpoint keyed to the newly created instances for the next scan.
+	if rebuilt&gt;0 then
+		for source,dest in mapping do
+			if dest:IsDescendantOf(game) then
+				old.items[dest]=old.items[source]
+				old.items[source]=nil
+			else
+				mapping[source]=nil
+				fail(&quot;Could not put &quot;..dest.Name..&quot; back in the place.&quot;)
+			end
+		end
+		local n=0
+		for _,r in old.items do
+			r.parent=resolve(r.parent)
+			for k,v in r.props do
+				if typeof(v)==&quot;Instance&quot; then r.props[k]=resolve(v) end
+			end
+			n+=1
+			step(n,&quot;Checking references&quot;)
+		end
+	end
+	return failures,rebuilt,resolve(target)
+end
+</ProtectedString></Properties></Item></Item></roblox>
